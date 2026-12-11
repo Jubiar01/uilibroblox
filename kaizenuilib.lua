@@ -1,14 +1,29 @@
 --[[
-	SkyUI v1.0 - standalone Roblox UI library (Luau)
-	Sidebar tabs, search, collapsible two-column sections, themes, configs, autoload.
+	SkyUI v1.1 - standalone Roblox UI library (Luau) + Lucide icons
+	Sidebar tabs, search, collapsible two-column sections, themes, configs, autoload,
+	notifications, tab tooltips and a pluggable icon system.
+
+	ICONS
+	  Any `Icon` field accepts:
+	    "house"                  Lucide icon name (needs Lib:UseLucide, falls back to a glyph if missing)
+	    { "check-circle", "circle-check" }   list of candidate names (first one that exists wins)
+	    123456789 / "rbxassetid://123456789" raw Roblox image (not recolored if you set LogoTint = false)
+	    "★"                      any 1-2 character text glyph
+	    { Url=, ImageRectOffset=, ImageRectSize= }   a ready made sprite
+
+	  Lib:UseLucide(true)             -> loads the latte-soft/lucide-roblox single file build
+	  Lib:UseLucide("https://...")    -> loads any URL that returns the Lucide module
+	  Lib:UseLucide(moduleTable)      -> any table with GetAsset(name, size) or GetAllAssets(size)
+	  Lib:UseLucide(function(name) return {Url=, ImageRectOffset=, ImageRectSize=} end)
+	  Call it BEFORE CreateWindow (or pass Lucide = true in CreateWindow options).
 
 	Controls : AddToggle, AddSlider, AddDropdown, AddButton, AddButtonRow, AddLabel,
 	           AddKeybind, AddTextbox, AddColorPicker, AddRow (custom)
-	Window   : AddTab, SelectTab, BuildSettings, LoadAutoload, Toggle, Unload,
+	Window   : AddTab, SelectTab, BuildSettings, LoadAutoload, Toggle, Unload, Notify,
 	           SetWatermark, SetKeybindList, SetToggleButton, SetScale, SetFont
 	Globals  : SkyUI.Flags[name] (current values), SkyUI.Options[name] (:Set / .Value)
 
-	Usage: local SkyUI = loadstring(readfile("SkyUI.lua"))()
+	Lucide icons are ISC licensed, lucide-roblox is MIT licensed. Credit them in your project.
 ]]
 
 local Players = game:GetService("Players")
@@ -17,7 +32,12 @@ local TweenService = game:GetService("TweenService")
 local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 
-local Lib = { Flags = {}, Options = {} }
+local Lib = {
+	Flags = {},
+	Options = {},
+	-- Standard single-file build from the releases page. Verify the URL for your version.
+	LucideUrl = "https://github.com/latte-soft/lucide-roblox/releases/latest/download/lucide-roblox.luau",
+}
 
 local function C(r, g, b) return Color3.fromRGB(r, g, b) end
 
@@ -58,9 +78,59 @@ local function bind(inst, prop, key) onTheme(function() inst[prop] = Theme[key] 
 local function bg(inst, key) bind(inst, "BackgroundColor3", key) end
 local function applyTheme() for _, fn in ipairs(ThemeFns) do pcall(fn) end end
 
----------------------------------------------------------------- helpers
+---------------------------------------------------------------- icons
+local Provider = nil          -- function(name) -> { Url, ImageRectOffset, ImageRectSize } | nil
+local IconCache = {}
+
+-- Offline fallbacks so the UI still looks fine when Lucide is not loaded.
+local Glyphs = {
+	["house"] = "⌂", ["home"] = "⌂", ["settings"] = "⚙", ["palette"] = "◐", ["search"] = "⌕",
+	["chevron-down"] = "▾", ["chevron-right"] = "▸", ["chevron-up"] = "▴", ["menu"] = "≡",
+	["info"] = "i", ["check"] = "✓", ["check-circle"] = "✓", ["circle-check"] = "✓",
+	["x"] = "✕", ["x-circle"] = "✕", ["circle-x"] = "✕",
+	["alert-triangle"] = "!", ["triangle-alert"] = "!", ["folder"] = "▤", ["sparkles"] = "✦",
+	["gem"] = "◆", ["star"] = "★", ["eye"] = "◉", ["sword"] = "⚔", ["swords"] = "⚔", ["user"] = "☻",
+	["layout-grid"] = "▦", ["keyboard"] = "⌨", ["sliders-horizontal"] = "≣", ["paintbrush"] = "✎",
+	["save"] = "▣", ["power"] = "⏻", ["plus"] = "+", ["minus"] = "-", ["monitor"] = "▭",
+	["zap"] = "ϟ", ["shield"] = "⛨", ["wrench"] = "⚒", ["globe"] = "◍", ["crosshair"] = "⌖",
+}
+
+local function fromProvider(name)
+	if not Provider then return nil end
+	local cached = IconCache[name]
+	if cached ~= nil then return cached or nil end
+	local ok, asset = pcall(Provider, name)
+	if ok and type(asset) == "table" and asset.Url then
+		IconCache[name] = asset
+		return asset
+	end
+	IconCache[name] = false
+	return nil
+end
+
+local function resolveIcon(icon)
+	if icon == nil then return { Glyph = "•" } end
+	if type(icon) == "table" then
+		if icon.Url or icon.Image then
+			return { Image = icon.Url or icon.Image, Offset = icon.ImageRectOffset, Size = icon.ImageRectSize, Raw = true }
+		end
+		for _, n in ipairs(icon) do
+			local r = resolveIcon(n)
+			if r.Image then return r end
+		end
+		return resolveIcon(icon[1])
+	end
+	local s = tostring(icon)
+	if tonumber(s) then return { Image = "rbxassetid://" .. s, Raw = true } end
+	if s:find("rbxasset") then return { Image = s, Raw = true } end
+	local a = fromProvider(s)
+	if a then return { Image = a.Url, Offset = a.ImageRectOffset, Size = a.ImageRectSize } end
+	return { Glyph = Glyphs[s] or ((utf8.len(s) or #s) <= 2 and s) or "•" }
+end
+
 local Defaults = {
 	Frame = { BorderSizePixel = 0 },
+	CanvasGroup = { BorderSizePixel = 0 },
 	TextLabel = { BackgroundTransparency = 1, BorderSizePixel = 0, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, FontFace = FontFaces.Inter },
 	TextButton = { AutoButtonColor = false, BorderSizePixel = 0, Text = "", TextSize = 13, FontFace = FontFaces.Inter },
 	TextBox = { BorderSizePixel = 0, TextSize = 13, FontFace = FontFaces.Inter, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left },
@@ -77,6 +147,64 @@ local function new(class, props, parent)
 	return inst
 end
 
+-- Returns (instance, colorPropertyName). Caller recolors with inst[prop] = color.
+local function makeIcon(icon, parent, px)
+	local r = resolveIcon(icon)
+	if r.Image then
+		local img = new("ImageLabel", {
+			Image = r.Image, Size = UDim2.fromOffset(px, px),
+			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		}, parent)
+		if r.Offset and r.Size then
+			img.ImageRectOffset = r.Offset
+			img.ImageRectSize = r.Size
+		end
+		return img, "ImageColor3"
+	end
+	return new("TextLabel", { Text = r.Glyph, TextSize = px, Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center }, parent), "TextColor3"
+end
+
+function Lib:UseLucide(source)
+	if source == true then source = Lib.LucideUrl end
+	local mod = source
+	if type(source) == "string" then
+		local ok, res = pcall(function() return loadstring(game:HttpGet(source))() end)
+		if not ok then
+			warn("[SkyUI] Could not load Lucide icons: " .. tostring(res))
+			return false
+		end
+		mod = res
+	end
+	if typeof(mod) == "Instance" then
+		local ok, res = pcall(require, mod)
+		if ok then mod = res end
+	end
+	local fn
+	if type(mod) == "function" then
+		fn = mod
+	elseif type(mod) == "table" then
+		if type(mod.GetAsset) == "function" then
+			fn = function(name) return mod.GetAsset(name, 48) end
+		elseif type(mod.GetAllAssets) == "function" then
+			local all
+			fn = function(name)
+				all = all or mod.GetAllAssets(48)
+				return all[name]
+			end
+		end
+	end
+	if not fn then
+		warn("[SkyUI] Unsupported Lucide source (needs GetAsset/GetAllAssets or a function).")
+		return false
+	end
+	Provider = fn
+	table.clear(IconCache)
+	return true
+end
+
+function Lib:HasIcon(name) return fromProvider(name) ~= nil end
+
+---------------------------------------------------------------- helpers
 local function label(parent, props, key)
 	local l = new("TextLabel", props, parent)
 	bind(l, "TextColor3", key or "Text")
@@ -101,15 +229,6 @@ local function lighten(c, a) return c:Lerp(Color3.new(1, 1, 1), a) end
 local function hoverable(btn, restKey)
 	btn.MouseEnter:Connect(function() tween(btn, { BackgroundColor3 = lighten(Theme[restKey or "Control"], 0.07) }) end)
 	btn.MouseLeave:Connect(function() tween(btn, { BackgroundColor3 = Theme[restKey or "Control"] }) end)
-end
-
-local function makeIcon(icon, parent, px)
-	local s = icon and tostring(icon)
-	if s and (s:find("rbxassetid") or tonumber(s)) then
-		if tonumber(s) then s = "rbxassetid://" .. s end
-		return new("ImageLabel", { Image = s, Size = UDim2.fromOffset(px, px), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5) }, parent), "ImageColor3"
-	end
-	return new("TextLabel", { Text = s or "•", TextSize = px, Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center }, parent), "TextColor3"
 end
 
 local function register(obj, o)
@@ -142,9 +261,18 @@ local function decodeValue(v)
 	return v
 end
 
+local NotifTypes = {
+	info = { icon = "info" },
+	success = { icon = { "check-circle", "circle-check", "check" }, color = C(94, 208, 160) },
+	warning = { icon = { "alert-triangle", "triangle-alert" }, color = C(235, 172, 78) },
+	error = { icon = { "x-circle", "circle-x", "x" }, color = C(224, 92, 92) },
+}
+
 ---------------------------------------------------------------- window
 function Lib:CreateWindow(opts)
 	opts = opts or {}
+	if opts.Lucide then Lib:UseLucide(opts.Lucide) end
+
 	local Window = { Tabs = {}, Keybinds = {}, MenuKey = opts.MenuKey or Enum.KeyCode.RightShift, _conns = {}, _autoloads = {} }
 	local title = opts.Title or "SkyUI"
 	local folder = opts.ConfigFolder or "SkyUI"
@@ -181,12 +309,16 @@ function Lib:CreateWindow(opts)
 	bg(sidebar, "Header")
 	local sideLine = new("Frame", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), Size = UDim2.new(0, 1, 1, 0) }, sidebar)
 	bg(sideLine, "Border")
-	if opts.Logo then
-		local holder = new("Frame", { Size = UDim2.new(1, 0, 0, 52), BackgroundTransparency = 1 }, sidebar)
-		new("ImageLabel", { Image = tostring(opts.Logo):find("rbxassetid") and tostring(opts.Logo) or ("rbxassetid://" .. tostring(opts.Logo)), Size = UDim2.fromOffset(34, 34), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5) }, holder)
-	else
-		local logo = label(sidebar, { Size = UDim2.new(1, 0, 0, 52), Text = opts.LogoText or "◆", TextSize = 24, TextXAlignment = Enum.TextXAlignment.Center }, "Accent")
+
+	local logoHolder = new("Frame", { Size = UDim2.new(1, 0, 0, 52), BackgroundTransparency = 1 }, sidebar)
+	local logo, logoProp = makeIcon(opts.Logo or opts.LogoText or "gem", logoHolder, 28)
+	local tintLogo = opts.LogoTint
+	if tintLogo == nil then
+		local lg = opts.Logo and tostring(opts.Logo) or ""
+		tintLogo = not (tonumber(lg) or lg:find("rbxasset"))
 	end
+	if tintLogo then bind(logo, logoProp, "Accent") end
+
 	local tabHolder = new("Frame", { Position = UDim2.fromOffset(0, 56), Size = UDim2.new(1, 0, 1, -56), BackgroundTransparency = 1 }, sidebar)
 	local tabList = list(tabHolder, 6)
 	tabList.HorizontalAlignment = Enum.HorizontalAlignment.Center
@@ -202,8 +334,10 @@ function Lib:CreateWindow(opts)
 
 	local searchBox = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(200, 28) }, header)
 	bg(searchBox, "Control"); corner(searchBox, 4); stroke(searchBox, "Border")
-	label(searchBox, { Position = UDim2.fromOffset(8, 0), Size = UDim2.fromOffset(16, 28), Text = "⌕", TextSize = 15, TextXAlignment = Enum.TextXAlignment.Center }, "FaintText")
-	local search = new("TextBox", { Position = UDim2.fromOffset(28, 0), Size = UDim2.new(1, -34, 1, 0), BackgroundTransparency = 1, PlaceholderText = "Search", Text = "" }, searchBox)
+	local searchIconHolder = new("Frame", { Position = UDim2.fromOffset(8, 0), Size = UDim2.fromOffset(16, 28), BackgroundTransparency = 1 }, searchBox)
+	local sIcon, sProp = makeIcon("search", searchIconHolder, 14)
+	bind(sIcon, sProp, "FaintText")
+	local search = new("TextBox", { Position = UDim2.fromOffset(30, 0), Size = UDim2.new(1, -36, 1, 0), BackgroundTransparency = 1, PlaceholderText = "Search", Text = "" }, searchBox)
 	bind(search, "TextColor3", "Text"); bind(search, "PlaceholderColor3", "FaintText")
 
 	-- content / footer
@@ -250,7 +384,7 @@ function Lib:CreateWindow(opts)
 	end))
 	track(UIS.InputEnded:Connect(function(i) if isPress(i) then dragStart = nil; resizeStart = nil end end))
 
-	-- overlays: watermark, keybind list, toggle button
+	-- overlays: watermark, keybind list, toggle button, tab tooltip
 	local wm = new("Frame", { Position = UDim2.fromOffset(14, 14), Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X, Visible = false }, gui)
 	bg(wm, "Window"); corner(wm, 4); stroke(wm, "Border"); pad(wm, 10, 0, 10, 0)
 	local wmText = label(wm, { Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X, Text = title }, "Text")
@@ -279,8 +413,59 @@ function Lib:CreateWindow(opts)
 		kbl.Visible = kblEnabled and n > 0
 	end
 
-	local tbtn = new("TextButton", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 14), Size = UDim2.fromOffset(38, 38), Text = "≡", TextSize = 22, Visible = false }, gui)
-	bg(tbtn, "Window"); bind(tbtn, "TextColor3", "Accent"); corner(tbtn, 6); stroke(tbtn, "Border")
+	local tbtn = new("TextButton", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 14), Size = UDim2.fromOffset(38, 38), Visible = false }, gui)
+	bg(tbtn, "Window"); corner(tbtn, 6); stroke(tbtn, "Border")
+	local tbIcon, tbProp = makeIcon("menu", tbtn, 20)
+	bind(tbIcon, tbProp, "Accent")
+
+	local tip = new("Frame", { Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X, Visible = false }, gui)
+	bg(tip, "Control"); corner(tip, 4); stroke(tip, "Border"); pad(tip, 8, 0, 8, 0)
+	local tipLbl = label(tip, { Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X, Text = "", TextSize = 12 }, "Text")
+
+	-- notifications (bottom right)
+	local notifHolder = new("Frame", {
+		AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -14, 1, -14),
+		Size = UDim2.fromOffset(280, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+	}, gui)
+	local nl = list(notifHolder, 8)
+	nl.VerticalAlignment = Enum.VerticalAlignment.Bottom
+	nl.HorizontalAlignment = Enum.HorizontalAlignment.Right
+
+	--[[ Window:Notify{ Title, Content, Duration = 4, Type = "info"|"success"|"warning"|"error", Icon = optional } ]]
+	function Window:Notify(n)
+		n = n or {}
+		local kind = NotifTypes[n.Type or "info"] or NotifTypes.info
+		local accent = kind.color or Theme.Accent
+		local duration = n.Duration or 4
+
+		local card = new("CanvasGroup", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, GroupTransparency = 1, BackgroundColor3 = Theme.Section }, notifHolder)
+		corner(card, 6)
+		new("UIStroke", { Color = Theme.Border, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, card)
+
+		local inner = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1 }, card)
+		pad(inner, 12, 10, 12, 14)
+		local iconHolder = new("Frame", { Size = UDim2.fromOffset(20, 20), BackgroundTransparency = 1 }, inner)
+		local ic, ip = makeIcon(n.Icon or kind.icon, iconHolder, 18)
+		ic[ip] = accent
+		new("TextLabel", { Position = UDim2.fromOffset(30, 1), Size = UDim2.new(1, -30, 0, 16), Text = n.Title or "Notification", TextSize = 14, TextColor3 = Theme.Text }, inner)
+		if n.Content and n.Content ~= "" then
+			new("TextLabel", {
+				Position = UDim2.fromOffset(30, 20), Size = UDim2.new(1, -30, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+				TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, Text = n.Content, TextSize = 12, TextColor3 = Theme.DimText,
+			}, inner)
+		end
+		local barBg = new("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, 2), BackgroundColor3 = Theme.Control }, card)
+		local bar = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = accent }, barBg)
+
+		tween(card, { GroupTransparency = 0 }, 0.2)
+		TweenService:Create(bar, TweenInfo.new(duration, Enum.EasingStyle.Linear), { Size = UDim2.fromScale(0, 1) }):Play()
+		task.delay(duration, function()
+			if not card.Parent then return end
+			tween(card, { GroupTransparency = 1 }, 0.25)
+			task.wait(0.3)
+			card:Destroy()
+		end)
+	end
 
 	function Window:Toggle() main.Visible = not main.Visible end
 	tbtn.MouseButton1Click:Connect(function() Window:Toggle() end)
@@ -366,8 +551,14 @@ function Lib:CreateWindow(opts)
 			icon[prop] = Tab.Selected and Theme.Accent or Theme.DimText
 		end
 		onTheme(Tab.Refresh)
-		btn.MouseEnter:Connect(function() if not Tab.Selected then icon[prop] = Theme.Text end end)
-		btn.MouseLeave:Connect(function() Tab.Refresh() end)
+		btn.MouseEnter:Connect(function()
+			if not Tab.Selected then icon[prop] = Theme.Text end
+			tipLbl.Text = Tab.Name
+			local p = btn.AbsolutePosition
+			tip.Position = UDim2.fromOffset(p.X + btn.AbsoluteSize.X + 8, p.Y + btn.AbsoluteSize.Y / 2 - 12)
+			tip.Visible = true
+		end)
+		btn.MouseLeave:Connect(function() tip.Visible = false; Tab.Refresh() end)
 		btn.MouseButton1Click:Connect(function() Window:SelectTab(Tab) end)
 
 		local page = new("ScrollingFrame", { Size = UDim2.fromScale(1, 1), Visible = false }, content)
@@ -396,13 +587,16 @@ function Lib:CreateWindow(opts)
 			local x = 10
 			if s.Icon then
 				local holder = new("Frame", { Size = UDim2.fromOffset(16, 16), Position = UDim2.new(0, 10, 0.5, -8), BackgroundTransparency = 1 }, head)
-				local ic, ip = makeIcon(s.Icon, holder, 14)
-				onTheme(function() ic[ip] = Theme.Accent end)
+				local ic, ip = makeIcon(s.Icon, holder, 15)
+				bind(ic, ip, "Accent")
 				x = 32
 			end
 			label(head, { Size = UDim2.new(1, -x - 34, 1, 0), Position = UDim2.fromOffset(x, 0), Text = Section.Name }, "Text")
-			local collapse = new("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -6, 0.5, 0), Size = UDim2.fromOffset(22, 22), Text = "-", TextSize = 16, BackgroundTransparency = 1 }, head)
-			bind(collapse, "TextColor3", "DimText")
+
+			local collapse = new("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -6, 0.5, 0), Size = UDim2.fromOffset(22, 22), BackgroundTransparency = 1 }, head)
+			local cIcon, cProp = makeIcon("chevron-down", collapse, 14)
+			bind(cIcon, cProp, "DimText")
+
 			local line = new("Frame", { Size = UDim2.new(1, 0, 0, 1), LayoutOrder = 2 }, frame)
 			bg(line, "Border")
 			local body = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 3 }, frame)
@@ -410,7 +604,7 @@ function Lib:CreateWindow(opts)
 			collapse.MouseButton1Click:Connect(function()
 				local open = not body.Visible
 				body.Visible = open; line.Visible = open
-				collapse.Text = open and "-" or "+"
+				tween(cIcon, { Rotation = open and 0 or -90 })
 			end)
 
 			local function addItem(f, name) table.insert(Section.Items, { Frame = f, Name = name or "" }) end
@@ -424,7 +618,14 @@ function Lib:CreateWindow(opts)
 			------------------------------------------------------ toggle
 			function Section:AddToggle(o)
 				local f = row(24, o.Name)
-				local lbl = label(f, { Size = UDim2.new(1, -46, 1, 0), Text = o.Name }, "Text")
+				local lx = 0
+				if o.Icon then
+					local holder = new("Frame", { Size = UDim2.fromOffset(16, 24), BackgroundTransparency = 1 }, f)
+					local ic, ip = makeIcon(o.Icon, holder, 14)
+					bind(ic, ip, "DimText")
+					lx = 22
+				end
+				label(f, { Position = UDim2.fromOffset(lx, 0), Size = UDim2.new(1, -46 - lx, 1, 0), Text = o.Name }, "Text")
 				local track_ = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(34, 18) }, f)
 				corner(track_, 9)
 				local knob = new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 2, 0.5, 0), Size = UDim2.fromOffset(14, 14) }, track_)
@@ -487,8 +688,10 @@ function Lib:CreateWindow(opts)
 				label(f, { Size = UDim2.new(1, 0, 0, 14), Text = o.Name, TextSize = 12, LayoutOrder = 1 }, "DimText")
 				local btn = new("TextButton", { Size = UDim2.new(1, 0, 0, 24), LayoutOrder = 2 }, f)
 				bg(btn, "Control"); corner(btn, 4); stroke(btn, "Border")
-				local cur = label(btn, { Size = UDim2.new(1, -24, 1, 0), Position = UDim2.fromOffset(8, 0) }, "Text")
-				label(btn, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(10, 10), Text = "▼", TextSize = 8, TextXAlignment = Enum.TextXAlignment.Center }, "DimText")
+				local cur = label(btn, { Size = UDim2.new(1, -28, 1, 0), Position = UDim2.fromOffset(8, 0) }, "Text")
+				local arrowHolder = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(12, 12), BackgroundTransparency = 1 }, btn)
+				local arrow, arrowProp = makeIcon("chevron-down", arrowHolder, 12)
+				bind(arrow, arrowProp, "DimText")
 				local drop = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, Visible = false, LayoutOrder = 3 }, f)
 				bg(drop, "Control"); corner(drop, 4); stroke(drop, "Border"); list(drop, 0); pad(drop, 0, 2, 0, 2)
 				local obj = { Type = "Dropdown", Options = o.Options or {} }
@@ -498,7 +701,11 @@ function Lib:CreateWindow(opts)
 					for _, opt in ipairs(obj.Options) do
 						local b = new("TextButton", { Size = UDim2.new(1, 0, 0, 22), Text = tostring(opt), TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1, TextColor3 = (opt == obj.Value) and Theme.Accent or Theme.Text }, drop)
 						pad(b, 8, 0, 0, 0)
-						b.MouseButton1Click:Connect(function() drop.Visible = false; obj:Set(opt) end)
+						b.MouseButton1Click:Connect(function()
+							drop.Visible = false
+							tween(arrow, { Rotation = 0 })
+							obj:Set(opt)
+						end)
 					end
 				end
 				function obj:Set(v, silent)
@@ -513,7 +720,10 @@ function Lib:CreateWindow(opts)
 					if not keep or not table.find(options, obj.Value) then obj.Value = options[1] end
 					obj:Set(obj.Value, true)
 				end
-				btn.MouseButton1Click:Connect(function() drop.Visible = not drop.Visible end)
+				btn.MouseButton1Click:Connect(function()
+					drop.Visible = not drop.Visible
+					tween(arrow, { Rotation = drop.Visible and 180 or 0 })
+				end)
 				onTheme(build)
 				register(obj, o)
 				obj:Set(obj.Value, true)
@@ -522,6 +732,7 @@ function Lib:CreateWindow(opts)
 			end
 
 			------------------------------------------------------ button(s) / label / textbox
+			-- each button: { Name, Callback, Icon = optional }
 			function Section:AddButtonRow(buttons)
 				local f = row(26, buttons[1] and buttons[1].Name or "")
 				list(f, 6, Enum.FillDirection.Horizontal)
@@ -529,6 +740,11 @@ function Lib:CreateWindow(opts)
 				for _, b in ipairs(buttons) do
 					local btn = new("TextButton", { Size = UDim2.new(1 / n, -(6 * (n - 1)) / n, 1, 0), Text = b.Name, TextXAlignment = Enum.TextXAlignment.Center }, f)
 					bg(btn, "Control"); bind(btn, "TextColor3", "Text"); corner(btn, 4); stroke(btn, "Border"); hoverable(btn)
+					if b.Icon then
+						local holder = new("Frame", { Size = UDim2.fromOffset(14, 14), Position = UDim2.new(0, 8, 0.5, -7), BackgroundTransparency = 1 }, btn)
+						local ic, ip = makeIcon(b.Icon, holder, 14)
+						bind(ic, ip, "Accent")
+					end
 					btn.MouseButton1Click:Connect(function() if b.Callback then task.spawn(b.Callback) end end)
 				end
 				return f
@@ -605,7 +821,7 @@ function Lib:CreateWindow(opts)
 				local hueBar = new("Frame", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), Size = UDim2.new(0, 18, 1, 0), BackgroundColor3 = Color3.new(1, 1, 1) }, panel)
 				corner(hueBar, 3)
 				local seq = {}
-				for i = 0, 6 do table.insert(seq, ColorSequenceKeypoint.new(i / 6, Color3.fromHSV(i / 6 % 1 == 0 and (i == 6 and 0.9999 or 0) or i / 6, 1, 1))) end
+				for i = 0, 6 do table.insert(seq, ColorSequenceKeypoint.new(i / 6, Color3.fromHSV(i == 6 and 0.9999 or i / 6, 1, 1))) end
 				new("UIGradient", { Rotation = 90, Color = ColorSequence.new(seq) }, hueBar)
 				local hueCur = new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Size = UDim2.new(1, 0, 0, 3), BackgroundColor3 = Color3.new(1, 1, 1) }, hueBar)
 				local obj = { Type = "ColorPicker" }
@@ -701,19 +917,23 @@ function Lib:CreateWindow(opts)
 			writefile(path(n), HttpService:JSONEncode(getData()))
 			selected = n
 			refresh()
+			Window:Notify({ Title = "Saved", Content = n, Type = "success", Duration = 2.5 })
 		end
 		local function load(n)
 			if not n or not isfile(path(n)) then return end
 			local ok, data = pcall(function() return HttpService:JSONDecode(readfile(path(n))) end)
-			if ok and type(data) == "table" then applyData(data) end
+			if ok and type(data) == "table" then
+				applyData(data)
+				Window:Notify({ Title = "Loaded", Content = n, Type = "info", Duration = 2.5 })
+			end
 		end
 		section:AddButtonRow({
-			{ Name = "Create", Callback = function() write(nameBox.Value) end },
-			{ Name = "Delete", Callback = function() if selected and isfile(path(selected)) then delfile(path(selected)); selected = nil; refresh() end end },
+			{ Name = "Create", Icon = "plus", Callback = function() write(nameBox.Value) end },
+			{ Name = "Delete", Icon = "x", Callback = function() if selected and isfile(path(selected)) then delfile(path(selected)); selected = nil; refresh() end end },
 		})
 		section:AddButtonRow({
-			{ Name = "Load", Callback = function() load(selected) end },
-			{ Name = "Save", Callback = function() write(selected) end },
+			{ Name = "Load", Icon = "folder", Callback = function() load(selected) end },
+			{ Name = "Save", Icon = "save", Callback = function() write(selected) end },
 		})
 		section:AddButtonRow({
 			{ Name = "Set Autoload", Callback = function() if selected then writefile(autoPath, selected); refreshAuto() end end },
@@ -731,14 +951,14 @@ function Lib:CreateWindow(opts)
 
 	function Window:BuildSettings()
 		-- themes
-		local themes = Window:AddTab({ Name = "Themes", Icon = "◐" })
+		local themes = Window:AddTab({ Name = "Themes", Icon = "palette" })
 		local pickers = {}
 		local function setTheme(tbl)
 			for k, v in pairs(tbl) do Theme[k] = v end
 			for k, p in pairs(pickers) do p:Set(Theme[k], true) end
 			applyTheme()
 		end
-		local pre = themes:AddSection({ Name = "Presets", Icon = "▦", Side = "Left" })
+		local pre = themes:AddSection({ Name = "Presets", Icon = "layout-grid", Side = "Left" })
 		for _, name in ipairs(PresetOrder) do
 			local r = pre:AddRow(28, name)
 			local b = new("TextButton", { Size = UDim2.fromScale(1, 1), Text = "" }, r)
@@ -752,12 +972,12 @@ function Lib:CreateWindow(opts)
 			end
 			b.MouseButton1Click:Connect(function() setTheme(p) end)
 		end
-		local custom = themes:AddSection({ Name = "Theme", Icon = "◐", Side = "Left" })
+		local custom = themes:AddSection({ Name = "Theme", Icon = "paintbrush", Side = "Left" })
 		for _, key in ipairs(ThemeKeys) do
 			pickers[key] = custom:AddColorPicker({ Name = key, NoFlag = true, Default = Theme[key], Callback = function(c) Theme[key] = c; applyTheme() end })
 		end
-		custom:AddButton({ Name = "Reset Theme", Callback = function() setTheme(Presets.Azure) end })
-		local tcfg = themes:AddSection({ Name = "Theme Configs", Icon = "▤", Side = "Right" })
+		custom:AddButton({ Name = "Reset Theme", Icon = "rotate-ccw", Callback = function() setTheme(Presets.Azure) end })
+		local tcfg = themes:AddSection({ Name = "Theme Configs", Icon = "folder", Side = "Right" })
 		buildManager(tcfg, "themes", function()
 			local d = {}
 			for _, k in ipairs(ThemeKeys) do d[k] = encodeValue(Theme[k]) end
@@ -769,8 +989,8 @@ function Lib:CreateWindow(opts)
 		end)
 
 		-- settings
-		local settings = Window:AddTab({ Name = "Settings", Icon = "⚙" })
-		local cfg = settings:AddSection({ Name = "Configs", Icon = "▤", Side = "Left" })
+		local settings = Window:AddTab({ Name = "Settings", Icon = "settings" })
+		local cfg = settings:AddSection({ Name = "Configs", Icon = "save", Side = "Left" })
 		buildManager(cfg, "configs", function()
 			local d = {}
 			for k, v in pairs(Lib.Flags) do d[k] = encodeValue(v) end
@@ -781,14 +1001,14 @@ function Lib:CreateWindow(opts)
 				if opt then pcall(function() opt:Set(decodeValue(v)) end) end
 			end
 		end)
-		local menu = settings:AddSection({ Name = "Menu", Icon = "⚙", Side = "Right" })
+		local menu = settings:AddSection({ Name = "Menu", Icon = "monitor", Side = "Right" })
 		menu:AddKeybind({ Name = "Menu Key", Flag = "MenuKey", Default = Window.MenuKey, NoList = true, Changed = function(k) if k ~= Enum.KeyCode.Unknown then Window.MenuKey = k end end })
 		menu:AddToggle({ Name = "Watermark", Flag = "Watermark", Callback = function(v) Window:SetWatermark(v) end })
 		menu:AddToggle({ Name = "Keybind List", Flag = "KeybindList", Callback = function(v) Window:SetKeybindList(v) end })
 		menu:AddToggle({ Name = "Toggle Button", Flag = "ToggleButton", Callback = function(v) Window:SetToggleButton(v) end })
 		menu:AddDropdown({ Name = "Font", Flag = "Font", Options = FontOrder, Default = "Inter", Callback = function(v) Window:SetFont(v) end })
 		menu:AddSlider({ Name = "Scale", Flag = "Scale", Min = 60, Max = 140, Default = 100, Increment = 5, Suffix = "%", Callback = function(v) Window:SetScale(v) end })
-		menu:AddButton({ Name = "Unload", Callback = function() Window:Unload() end })
+		menu:AddButton({ Name = "Unload", Icon = "power", Callback = function() Window:Unload() end })
 	end
 
 	return Window
